@@ -81,12 +81,15 @@ STATE = {
     "current": "",
     "proc": None,
     "scripts": None,
+    "last_log_at": 0.0,
 }
 BUSY_LOCK = threading.Lock()
 LOGS = []
 LOG_SEQ = 0
 LOG_LOCK = threading.Lock()
 STOP = [False]
+STALL_LIMIT = int(os.environ.get("PANEL_STALL_LIMIT", "600"))
+WATCHDOG_TICK = 10
 
 
 # ---------------------------------------------------------------- 日志
@@ -131,6 +134,7 @@ def _push_log(text):
     with LOG_LOCK:
         LOG_SEQ += 1
         LOGS.append((LOG_SEQ, text))
+        STATE["last_log_at"] = time.time()
         if len(LOGS) > 800:
             del LOGS[:300]
 
@@ -351,6 +355,41 @@ def _do_task_kind(kind, payload):
         _fetch_tasks()
 
 
+def _kill_proc_tree(proc):
+    """结束进程及其子进程树（Windows），避免签名桥等子进程残留。"""
+    try:
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _watchdog():
+    """脚本超过 STALL_LIMIT 秒无日志输出则判定卡死，强制结束以释放 busy 锁。"""
+    while True:
+        time.sleep(WATCHDOG_TICK)
+        try:
+            if not STATE["busy"] or STATE.get("proc") is None:
+                continue
+            proc = STATE["proc"]
+            if proc.poll() is not None:
+                continue
+            last = STATE.get("last_log_at") or 0.0
+            if not last:
+                continue
+            idle = time.time() - last
+            if idle <= STALL_LIMIT:
+                continue
+            _push_log("【看门狗】脚本已 %.0f 秒无输出，判定卡死，强制结束" % idle)
+            STOP[0] = True
+            _kill_proc_tree(proc)
+        except Exception as exc:
+            _push_log("【看门狗】异常：%s" % exc)
+
+
 def _worker(kind, payload):
     STOP[0] = False
     try:
@@ -471,7 +510,7 @@ def api_stop():
     _push_log("收到停止请求")
     if proc is not None and proc.poll() is None:
         try:
-            proc.terminate()
+            _kill_proc_tree(proc)
         except Exception as exc:
             _push_log("结束进程失败：%s" % exc)
     return Response(json.dumps({"ok": True}), mimetype="application/json")
@@ -775,6 +814,7 @@ setInterval(()=>{ if(!BUSY) return; poll(); },1500);
 
 def main():
     atexit.register(lambda: STATE["client"] and STATE["client"].close())
+    threading.Thread(target=_watchdog, daemon=True).start()
     _push_log("面板已启动：http://127.0.0.1:%d" % PORT)
     _push_log("脚本页点一行即可运行；领券中心页可逐个任务点执行")
     url = "http://127.0.0.1:%d" % PORT

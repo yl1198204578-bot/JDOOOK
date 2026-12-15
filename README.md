@@ -54,6 +54,7 @@ pt_key=xxx;pt_pin=jd_xxx;User-Agent=jdapp;iPhone;16.1.50;;;M/5.0;appBuild/171135
 | jd_jdpm.py            | 京豆拍卖     |
 | jd_jdtj.py            | 京东特价     |
 | jd_jdtjnc.py          | 京东特价农场   |
+| jd_jdtjzd.py          | 京东特价种豆   |
 | jd_jdts.py            | 京东图书     |
 | jd_jdxy.py            | 京东校园     |
 | jd_jdzjb.py           | 家电赚金币    |
