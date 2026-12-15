@@ -1,0 +1,17 @@
+/jd_jrld.py
+/_payload/jd_jrld.py.bin
+/jd_gjdzl.py
+/_payload/jd_gjdzl.py.bin
+/jd_zbcj.py
+/_payload/jd_zbcj.py.bin
+.manifest.json
+cache/
+ck/
+_*.dec.py
+.env
+utils/openssl/
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.workbuddy/
