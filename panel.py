@@ -59,6 +59,7 @@ if not os.environ.get("FARM_BROWSER"):
 
 import _boot  # noqa: F401,E402
 import _patch_login  # noqa: E402
+import daily_tracker  # noqa: E402
 
 _patch_login.apply()
 
@@ -81,6 +82,7 @@ STATE = {
     "current": "",
     "proc": None,
     "scripts": None,
+    "on_demand": None,
     "last_log_at": 0.0,
 }
 BUSY_LOCK = threading.Lock()
@@ -145,12 +147,18 @@ def _logs_since(seq):
 
 
 # ---------------------------------------------------------------- 脚本清单
+ON_DEMAND_FILES = ("jd_pingjia.py", "jd_beans_7days_new.py")
+
+
 def _scan_scripts():
     if STATE["scripts"] is not None:
         return STATE["scripts"]
     items = []
+    on_demand_map = {}
     for filename in sorted(os.listdir(ROOT)):
         if not (filename.startswith("jd_") and filename.endswith(".py")):
+            continue
+        if filename == "jd_yjwc.py":
             continue
         full = os.path.join(ROOT, filename)
         if not os.path.isfile(full):
@@ -174,14 +182,19 @@ def _scan_scripts():
                 continue
             if re.match(r"^[\d\*/\-, ]+\s+\S+\.py$", line):
                 sched = line
-        items.append({
+        entry = {
             "file": filename,
             "name": name or filename[:-3],
             "sched": sched,
             "version": version,
-        })
+        }
+        if filename in ON_DEMAND_FILES:
+            on_demand_map[filename] = entry
+        else:
+            items.append(entry)
     items.sort(key=lambda item: item["name"])
     STATE["scripts"] = items
+    STATE["on_demand"] = [on_demand_map[f] for f in ON_DEMAND_FILES if f in on_demand_map]
     return items
 
 
@@ -285,6 +298,23 @@ def _run_task(task):
 
 
 # ---------------------------------------------------------------- 执行
+def _active_pin():
+    summary = _cookie_summary()
+    if summary["jd_pins"]:
+        return summary["jd_pins"][0]
+    if summary["cached_pins"]:
+        return summary["cached_pins"][0]
+    return "default"
+
+
+def _script_name_for(filename):
+    _scan_scripts()
+    for item in (STATE["scripts"] or []) + (STATE["on_demand"] or []):
+        if item["file"] == filename:
+            return item["name"]
+    return filename[:-3]
+
+
 def _run_script(filename, gap):
     path = os.path.join(ROOT, filename)
     if not os.path.isfile(path):
@@ -306,8 +336,10 @@ def _run_script(filename, gap):
         text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
     STATE["proc"] = proc
+    captured = []
     try:
         for line in proc.stdout:
+            captured.append(line)
             _push_log(line.rstrip())
             if STOP[0]:
                 _push_log("收到停止请求，正在结束进程……")
@@ -315,6 +347,13 @@ def _run_script(filename, gap):
                 break
         code = proc.wait()
         _push_log("—— 脚本结束，退出码 %s ——" % code)
+        if filename != "jd_yjwc.py" and not STOP[0]:
+            entry = daily_tracker.record_run(
+                ROOT, _active_pin(), filename, _script_name_for(filename),
+                code, "".join(captured),
+            )
+            if code != 0:
+                _push_log("失败归因：[%s] %s" % (entry["category"], entry["reason"]))
     finally:
         STATE["proc"] = None
 
@@ -430,10 +469,27 @@ def index():
     return Response(PAGE, mimetype="text/html; charset=utf-8")
 
 
+def _with_today(items, pin_records):
+    out = []
+    for item in items:
+        rec = pin_records.get(item["file"]) or {}
+        out.append({
+            **item,
+            "today_status": rec.get("status", ""),
+            "today_category": rec.get("category", ""),
+            "today_reason": rec.get("reason", ""),
+        })
+    return out
+
+
 @app.route("/api/scripts")
 def api_scripts():
-    payload = {"scripts": _scan_scripts(), "busy": STATE["busy"],
-               "current": STATE["current"], "role": "scripts"}
+    scripts = _scan_scripts()
+    pin_records = daily_tracker.load_today(ROOT).get(_active_pin(), {})
+    payload = {"scripts": _with_today(scripts, pin_records),
+               "on_demand": _with_today(STATE["on_demand"] or [], pin_records),
+               "busy": STATE["busy"], "current": STATE["current"], "role": "scripts",
+               "has_run_all": os.path.isfile(os.path.join(ROOT, "jd_yjwc.py"))}
     return Response(json.dumps(payload, ensure_ascii=False), mimetype="application/json")
 
 
@@ -516,6 +572,109 @@ def api_stop():
     return Response(json.dumps({"ok": True}), mimetype="application/json")
 
 
+def _normalize_cookie_input(raw):
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("curl "):
+        text = re.sub(r"\\\s*\r?\n\s*", " ", text)
+        return " ".join(line.strip() for line in text.splitlines() if line.strip())
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return "&".join(lines)
+
+
+def _save_env_vars(updates):
+    env_path = os.path.join(ROOT, ".env")
+    existing = []
+    if os.path.isfile(env_path):
+        with open(env_path, "r", encoding="utf-8", errors="ignore") as handle:
+            existing = handle.read().splitlines()
+    seen = set()
+    out = []
+    for line in existing:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in line:
+            k = line.split("=", 1)[0].strip()
+            if k in updates:
+                out.append("%s=%s" % (k, updates[k]))
+                seen.add(k)
+                continue
+        out.append(line)
+    for k, v in updates.items():
+        if k not in seen:
+            out.append("%s=%s" % (k, v))
+    with open(env_path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join(out) + "\n")
+    for k, v in updates.items():
+        os.environ[k] = v
+    if STATE["client"] is not None:
+        try:
+            STATE["client"].close()
+        except Exception:
+            pass
+        STATE["client"] = None
+    STATE["profiles"] = None
+
+
+def _cookie_summary():
+    jd_raw = os.environ.get("JD_COOKIE") or ""
+    web_raw = os.environ.get("WEBJD_COOKIE") or ""
+    jd_pins = list(dict.fromkeys(re.findall(r"pt_pin=([^;,\s&'\x22]+)", jd_raw)))
+    web_pins = list(dict.fromkeys(re.findall(r"(?:^|[;\s&])(?:pin|_pst)=([^;,\s&'\x22]+)", web_raw)))
+    cache_dir = os.path.join(ROOT, "cache", "accounts")
+    cached = []
+    if os.path.isdir(cache_dir):
+        cached = sorted(fn[:-5] for fn in os.listdir(cache_dir) if fn.endswith(".json"))
+    return {
+        "has_jd": bool(jd_raw.strip()),
+        "jd_pins": jd_pins,
+        "has_web": bool(web_raw.strip()),
+        "web_pins": web_pins,
+        "cached_pins": cached,
+    }
+
+
+@app.route("/api/cookie", methods=["GET", "POST"])
+def api_cookie():
+    if request.method == "GET":
+        return Response(json.dumps({"ok": True, **_cookie_summary()}, ensure_ascii=False),
+                        mimetype="application/json")
+    if STATE["busy"]:
+        return Response(json.dumps({"ok": False, "msg": "有任务在跑，请先停止或等待结束"}, ensure_ascii=False),
+                        mimetype="application/json")
+    data = request.get_json(silent=True) or {}
+    jd_val = _normalize_cookie_input(data.get("jd_cookie"))
+    web_val = _normalize_cookie_input(data.get("webjd_cookie"))
+    updates = {}
+    if jd_val:
+        updates["JD_COOKIE"] = jd_val
+    if web_val:
+        updates["WEBJD_COOKIE"] = web_val
+    if not updates:
+        return Response(json.dumps({"ok": False, "msg": "请至少填写 JD_COOKIE 或 WEBJD_COOKIE"}, ensure_ascii=False),
+                        mimetype="application/json")
+    _save_env_vars(updates)
+    pins = []
+    warn = ""
+    if "JD_COOKIE" in updates:
+        try:
+            profiles = ready_accounts()
+            STATE["profiles"] = profiles
+            pins = [p.pt_pin for p in profiles]
+            if not pins:
+                warn = "已写入 .env，但未识别出完整手机端账号（请确认含 pt_key/pt_pin 及设备字段或已有账号缓存）"
+        except Exception as exc:
+            warn = "已写入 .env，解析账号时提示：%s" % exc
+    summary = _cookie_summary()
+    if not pins:
+        pins = summary["jd_pins"]
+    updated_keys = "、".join(updates.keys())
+    _push_log("已更新 %s 到 .env（账号：%s）" % (updated_keys, "、".join(pins) if pins else "已保存"))
+    msg = warn or ("Cookie 已更新并生效（账号：%s）" % ("、".join(pins) if pins else "已保存"))
+    return Response(json.dumps({"ok": True, "pins": pins, "msg": msg, "warn": bool(warn), **summary}, ensure_ascii=False),
+                    mimetype="application/json")
+
+
 # ---------------------------------------------------------------- 页面
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -560,6 +719,11 @@ PAGE = r"""<!DOCTYPE html>
            border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
   .card h2 input{flex:1;max-width:220px;padding:4px 9px;border:1px solid var(--line);
                  border-radius:6px;font:inherit;font-size:13px;font-weight:400}
+  .ondemand{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 16px;
+            border-bottom:1px solid var(--line);background:#fbfcfe}
+  .od-label{font-size:12px;color:var(--sub);font-weight:600;white-space:nowrap}
+  .od-btns{display:flex;gap:8px;flex-wrap:wrap}
+  .ondemand button.active{border-color:var(--blue);color:var(--blue);background:#eef4ff}
   .list{max-height:min(70vh,660px);overflow:auto}
   .item{display:flex;align-items:center;gap:12px;padding:9px 16px;border-bottom:1px solid #f2f3f5;cursor:pointer}
   .item:hover{background:#fafbfc}
@@ -579,6 +743,7 @@ PAGE = r"""<!DOCTYPE html>
   .tag.bean{background:#eaf5ee;color:var(--green)}
   .tag.no{background:#f2f3f5;color:var(--gray)}
   .tag.warn{background:#fff5e6;color:var(--amber)}
+  .tag.fail{background:#fdecea;color:var(--red)}
   .prog{font-variant-numeric:tabular-nums;color:var(--sub);font-size:13px;white-space:nowrap}
   .prog b{color:var(--text)}
   #log{height:min(70vh,660px);overflow:auto;padding:12px 14px;background:#1e2126;color:#d7dae0;
@@ -591,6 +756,16 @@ PAGE = r"""<!DOCTYPE html>
   .foot{padding:9px 16px;border-top:1px solid var(--line);color:var(--sub);font-size:12px;
         display:flex;gap:14px;align-items:center;flex-wrap:wrap}
   .count{color:var(--gray);font-size:12px;font-weight:400}
+  .modal{position:fixed;inset:0;background:rgba(15,23,42,.42);display:flex;align-items:center;justify-content:center;padding:16px;z-index:20}
+  .modal[hidden]{display:none}
+  .modal-box{width:min(640px,100%);background:#fff;border-radius:12px;border:1px solid var(--line);padding:16px 18px;box-shadow:0 12px 32px rgba(0,0,0,.16)}
+  .modal-box h3{margin:0 0 8px;font-size:15px}
+  .modal-box .sub{font-size:12px;color:var(--sub);margin-bottom:10px}
+  .modal-box label{display:block;font-size:12px;font-weight:600;color:var(--sub);margin:10px 0 4px}
+  .modal-box textarea{width:100%;min-height:86px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:12px/1.5 ui-monospace,Consolas,monospace;resize:vertical}
+  .modal-msg{min-height:18px;font-size:12px;margin-top:8px;color:var(--green)}
+  .modal-msg.err{color:var(--red)}
+  .modal-acts{display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap}
 </style>
 </head>
 <body>
@@ -600,6 +775,8 @@ PAGE = r"""<!DOCTYPE html>
   <span class="pill" id="status">空闲</span>
   <span class="spacer"></span>
   <label class="gapwrap">请求间隔 <input id="gap" type="number" min="1" max="60" value="6"> 秒</label>
+  <button id="btnCookie">更新 Cookie</button>
+  <button id="btnRunAll" class="primary" title="按账号依次运行全部活动脚本（自动跳过今日已完成、统计类与禁用脚本）">一键完成全部任务</button>
   <button id="btnStop" class="danger" disabled>停止</button>
 </header>
 
@@ -610,6 +787,10 @@ PAGE = r"""<!DOCTYPE html>
 
 <main>
   <section class="card" id="paneScripts">
+    <div class="ondemand" id="onDemandBar" hidden>
+      <span class="od-label">按需工具（不参与一键完成）</span>
+      <div class="od-btns" id="onDemandList"></div>
+    </div>
     <h2>点名称直接运行 <span class="count" id="sCount"></span>
         <input id="q" placeholder="搜索脚本名称"></h2>
     <div class="list" id="scriptList"><div class="empty">加载中…</div></div>
@@ -637,8 +818,24 @@ PAGE = r"""<!DOCTYPE html>
   </aside>
 </main>
 
+<div class="modal" id="cookieModal" hidden>
+  <div class="modal-box">
+    <h3>每日更新 Cookie</h3>
+    <div class="sub" id="cookieInfo">加载当前账号状态…</div>
+    <label for="inJdCookie">手机端 JD_COOKIE（支持粘贴整段 cURL，或每天新的 pt_key=...;pt_pin=...;；留空保持不变）</label>
+    <textarea id="inJdCookie" placeholder="例如：pt_key=app_open...;pt_pin=jd_xxx; 或直接粘贴抓包复制的整段 curl ..."></textarea>
+    <label for="inWebCookie">网页端 WEBJD_COOKIE（可选，仅网页签到中心用；留空保持不变）</label>
+    <textarea id="inWebCookie" style="min-height:60px" placeholder="例如：包含 thor=...; pin=...; 的完整 Cookie 串"></textarea>
+    <div class="modal-msg" id="cookieMsg"></div>
+    <div class="modal-acts">
+      <button id="btnCookieCancel">取消</button>
+      <button id="btnCookieSave">仅保存</button>
+      <button id="btnCookieRun" class="primary">保存并一键完成全部任务</button>
+    </div>
+  </div>
+</div>
 <script>
-let SEQ=0, SCRIPTS=[], TASKS=[], FETCHED=0, BUSY=false, TIMER=null, TAB="scripts", CUR="";
+let SEQ=0, SCRIPTS=[], ON_DEMAND=[], TASKS=[], FETCHED=0, BUSY=false, TIMER=null, TAB="scripts", CUR="";
 const $ = (id)=>document.getElementById(id);
 
 function fmtTime(ts){
@@ -652,12 +849,29 @@ function escapeHtml(s){
 
 function setStatus(){
   const el=$("status");
-  if(BUSY){ el.className="pill busy"; el.textContent = CUR ? ("运行中：" + CUR) : "运行中"; }
+  if(BUSY){
+    el.className="pill busy";
+    el.textContent = CUR === "jd_yjwc.py" ? "运行中：一键完成全部任务" : (CUR ? ("运行中：" + CUR) : "运行中");
+  }
   else { el.className="pill on"; el.textContent="空闲"; }
+  $("btnCookie").disabled=BUSY;
+  $("btnRunAll").disabled=BUSY;
   $("btnStop").disabled=!BUSY;
 }
 
 /* ---------- 脚本列表 ---------- */
+function renderOnDemand(){
+  const bar=$("onDemandBar"), box=$("onDemandList");
+  if(!ON_DEMAND.length){ bar.hidden=true; box.innerHTML=""; return; }
+  bar.hidden=false;
+  box.innerHTML=ON_DEMAND.map(s=>{
+    const active=CUR&&CUR===s.file;
+    return '<button data-run="'+escapeHtml(s.file)+'" class="'+(active?"active":"")+'" title="'+escapeHtml(s.file)+'" '+(BUSY?"disabled":"")+'>'+escapeHtml(s.name)+'</button>';
+  }).join("");
+  box.querySelectorAll("button[data-run]").forEach(btn=>{
+    btn.onclick=()=>runScript(btn.getAttribute("data-run"));
+  });
+}
 function renderScripts(){
   const q=$("q").value.trim().toLowerCase();
   let rows=SCRIPTS.filter(s=>!q||s.name.toLowerCase().includes(q)||s.file.toLowerCase().includes(q));
@@ -666,9 +880,13 @@ function renderScripts(){
   let html="";
   rows.forEach(s=>{
     const active = CUR && CUR===s.file;
+    let badge="";
+    if(s.today_status==="ok") badge='<span class="tag bean">今日已跑</span>';
+    else if(s.today_status==="fail") badge='<span class="tag fail" title="'+escapeHtml(s.today_reason||"")+'">今日失败 · '+escapeHtml(s.today_category||"系统/风控原因")+'</span>';
     html += '<div class="item'+(active?" active":"")+'" data-file="'+escapeHtml(s.file)+'">'
       + '<span class="nm">'+escapeHtml(s.name)+'</span>'
       + '<span class="meta">'+escapeHtml(s.sched||s.file)+'</span>'
+      + badge
       + '<button data-run="'+escapeHtml(s.file)+'" '+(BUSY?"disabled":"")+'>运行</button>'
       + '</div>';
   });
@@ -689,7 +907,7 @@ async function runScript(file){
   const d=await r.json();
   if(!d.ok){ $("tip").textContent="有任务在跑，等它结束"; return; }
   $("tip").textContent="";
-  CUR=file; BUSY=true; setStatus(); renderScripts();
+  CUR=file; BUSY=true; setStatus(); renderOnDemand(); renderScripts();
   startPoll();
 }
 
@@ -733,14 +951,14 @@ async function loadTasks(){
   if(d.account) $("acct").textContent="账号 "+d.account;
   BUSY=!!d.busy; CUR=d.current||"";
   if(!TAB||TAB==="tasks"){ renderTasks(); }
-  setStatus(); renderScripts();
+  setStatus(); renderOnDemand(); renderScripts();
 }
 
 async function runOne(aid){
   const r=await fetch("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({aid:aid})});
   const d=await r.json();
   if(!d.ok){ return; }
-  BUSY=true; setStatus(); renderTasks(); renderScripts(); startPoll();
+  BUSY=true; setStatus(); renderTasks(); renderOnDemand(); renderScripts(); startPoll();
 }
 
 /* ---------- 日志 ---------- */
@@ -767,7 +985,7 @@ async function poll(){
   BUSY=!!d.busy; CUR=d.current||"";
   if(wasBusy&&!BUSY){
     clearInterval(TIMER); TIMER=null;
-    setStatus(); renderScripts();
+    await reloadScripts();
     if(TAB==="tasks") await loadTasks();
   } else { setStatus(); }
 }
@@ -781,12 +999,61 @@ document.querySelectorAll(".tab").forEach(tab=>{
     $("paneScripts").hidden = TAB!=="scripts";
     $("paneTasks").hidden = TAB!=="tasks";
     if(TAB==="tasks") loadTasks();
-    if(TAB==="scripts") renderScripts();
+    if(TAB==="scripts"){ renderOnDemand(); renderScripts(); }
   };
 });
 $("q").oninput=renderScripts;
 $("onlyBean").onchange=renderTasks;
 $("hideDone").onchange=renderTasks;
+
+async function openCookieModal(){
+  $("cookieMsg").textContent=""; $("cookieMsg").className="modal-msg";
+  $("inJdCookie").value=""; $("inWebCookie").value="";
+  $("cookieModal").hidden=false;
+  const r=await fetch("/api/cookie"); const d=await r.json();
+  const jdText = d.jd_pins && d.jd_pins.length ? d.jd_pins.join("、") : (d.has_jd ? "已配置" : "未配置");
+  const webText = d.web_pins && d.web_pins.length ? d.web_pins.join("、") : (d.has_web ? "已配置" : "未配置");
+  const cacheText = d.cached_pins && d.cached_pins.length ? d.cached_pins.join("、") : "无";
+  $("cookieInfo").textContent = "当前 JD_COOKIE：" + jdText + " ｜ WEBJD_COOKIE：" + webText + " ｜ 已缓存设备：" + cacheText;
+  if(d.jd_pins && d.jd_pins.length) $("acct").textContent="账号 " + d.jd_pins.join("、");
+}
+async function saveCookie(andRunAll){
+  const jd=$("inJdCookie").value.trim(), web=$("inWebCookie").value.trim();
+  if(!jd && !web){
+    $("cookieMsg").className="modal-msg err";
+    $("cookieMsg").textContent="请至少粘贴 JD_COOKIE 或 WEBJD_COOKIE";
+    return;
+  }
+  $("btnCookieSave").disabled=true; $("btnCookieRun").disabled=true;
+  try{
+    const r=await fetch("/api/cookie",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({jd_cookie:jd, webjd_cookie:web})});
+    const d=await r.json();
+    if(!d.ok){
+      $("cookieMsg").className="modal-msg err";
+      $("cookieMsg").textContent=d.msg||"保存失败";
+      return;
+    }
+    if(d.pins && d.pins.length) $("acct").textContent="账号 " + d.pins.join("、");
+    $("cookieMsg").className=d.warn ? "modal-msg err" : "modal-msg";
+    $("cookieMsg").textContent=d.msg||"已保存";
+    if(andRunAll){
+      $("cookieModal").hidden=true;
+      await runScript("jd_yjwc.py");
+    } else {
+      setTimeout(()=>{ $("cookieModal").hidden=true; }, 650);
+    }
+  } finally {
+    $("btnCookieSave").disabled=false; $("btnCookieRun").disabled=false;
+  }
+}
+$("btnCookie").onclick=openCookieModal;
+$("btnCookieCancel").onclick=()=>{ $("cookieModal").hidden=true; };
+$("cookieModal").onclick=(ev)=>{ if(ev.target===$("cookieModal")) $("cookieModal").hidden=true; };
+$("btnCookieSave").onclick=()=>saveCookie(false);
+$("btnCookieRun").onclick=()=>saveCookie(true);
+
+$("btnRunAll").onclick=()=>runScript("jd_yjwc.py");
 $("btnStop").onclick=()=>fetch("/api/stop",{method:"POST"});
 $("btnRefresh").onclick=async()=>{
   const r=await fetch("/api/refresh",{method:"POST"}); const d=await r.json();
@@ -799,10 +1066,15 @@ $("btnAll").onclick=async()=>{
   BUSY=true; setStatus(); renderTasks(); startPoll();
 };
 
-(async function init(){
+async function reloadScripts(){
   const r=await fetch("/api/scripts"); const d=await r.json();
-  SCRIPTS=d.scripts||[]; BUSY=!!d.busy; CUR=d.current||"";
-  renderScripts(); setStatus();
+  SCRIPTS=d.scripts||[]; ON_DEMAND=d.on_demand||[]; BUSY=!!d.busy; CUR=d.current||"";
+  if(d.has_run_all === false) $("btnRunAll").hidden = true;
+  renderOnDemand(); renderScripts(); setStatus();
+}
+(async function init(){
+  await reloadScripts();
+  try{ const cr=await fetch("/api/cookie"); const cd=await cr.json(); if(cd.jd_pins&&cd.jd_pins.length) $("acct").textContent="账号 "+cd.jd_pins.join("、"); }catch(e){}
   if(BUSY) startPoll();
 })();
 setInterval(()=>{ if(!BUSY) return; poll(); },1500);
