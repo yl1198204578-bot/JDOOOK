@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""每日任务运行记录与失败归因（本地保存在 cache/daily_runs/YYYY-MM-DD.json）。"""
+"""每日任务运行记录、失败归因与微信提醒（本地保存在 cache/daily_runs/YYYY-MM-DD.json）。"""
 
 import json
 import os
 import re
 import threading
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Tuple
 
@@ -42,6 +44,15 @@ _BUSINESS_EXCEPTIONS = (
     "NoAccounts",
     "HotSkip",
     "TlsError",
+)
+
+_COOKIE_EXPIRED_PATTERNS = (
+    r"Cookie\s*已失效",
+    r"网页\s*Cookie\s*已失效",
+    r"请先进行登录",
+    r"登录已过期",
+    r"Cookie\s*已过期",
+    r"请重新获取",
 )
 
 
@@ -82,6 +93,43 @@ def load_today(root: str) -> Dict[str, Dict[str, Dict[str, Any]]]:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _write_today(root: str, pin: str, filename: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+    pin_key = (pin or "default").strip() or "default"
+    with _LOCK:
+        folder = _runs_dir(root)
+        os.makedirs(folder, exist_ok=True)
+        _prune_old(folder)
+        data = load_today(root)
+        bucket = data.setdefault(pin_key, {})
+        bucket[filename] = entry
+        path = _today_path(root)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    return entry
+
+
+def is_cookie_expired(output_text: str, filename: str = "") -> bool:
+    text = output_text or ""
+    if filename == "jd_wyqdzx.py" or re.search(r"网页\s*Cookie\s*已失效", text, re.I):
+        return False
+    return any(re.search(pat, text, re.I) for pat in _COOKIE_EXPIRED_PATTERNS)
+
+
+def mark_running(root: str, pin: str, filename: str, name: str) -> Dict[str, Any]:
+    entry = {
+        "name": name or filename[:-3],
+        "file": filename,
+        "status": "running",
+        "code": None,
+        "category": "",
+        "reason": "正在运行",
+        "updated_at": datetime.now(CHINA_TZ).strftime("%H:%M:%S"),
+    }
+    return _write_today(root, pin, filename, entry)
 
 
 def _last_meaningful_line(lines: List[str]) -> str:
@@ -144,7 +192,7 @@ def classify_failure(output_text: str, code: int) -> Tuple[str, str]:
         r"没有 node 可执行文件|node 可执行",
         r"签名脚本加载失败|Failed to fetch",
         r"ProxyError|代理.*(?:失败|异常|不可用)",
-        r"ReadTimeout|ConnectTimeout|timed out|超时|ConnectionError|RemoteDisconnected|SSLError|Max retries exceeded",
+        r"ReadTimeout|ConnectTimeout|TimeoutError|WinError\s*100(?:53|54|60|61)|timed out|超时|ConnectionError|ConnectionResetError|ConnectionAbortedError|RemoteDisconnected|SSLError|Max retries exceeded",
         r"找不到\s*Edge|找不到浏览器|FARM_BROWSER",
     )
     for pat in env_patterns:
@@ -199,7 +247,6 @@ def record_run(
     code: int,
     output_text: str,
 ) -> Dict[str, Any]:
-    pin_key = (pin or "default").strip() or "default"
     status = "ok" if code == 0 else "fail"
     if status == "ok":
         category = ""
@@ -215,19 +262,66 @@ def record_run(
         "reason": reason,
         "updated_at": datetime.now(CHINA_TZ).strftime("%H:%M:%S"),
     }
-    with _LOCK:
-        folder = _runs_dir(root)
-        os.makedirs(folder, exist_ok=True)
-        _prune_old(folder)
-        data = load_today(root)
-        bucket = data.setdefault(pin_key, {})
-        bucket[filename] = entry
-        path = _today_path(root)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    return entry
+    return _write_today(root, pin, filename, entry)
+
+
+def send_wechat_alert(title: str, content: str, token: str = "") -> Tuple[bool, str]:
+    """发送微信提醒。自动识别：企业微信 Webhook / Server酱(SCT...) / PushPlus Token。"""
+    tok = (
+        token
+        or os.environ.get("WECHAT_PUSH_TOKEN")
+        or os.environ.get("PUSHPLUS_TOKEN")
+        or os.environ.get("SERVERCHAN_KEY")
+        or os.environ.get("WECOM_WEBHOOK")
+        or ""
+    ).strip()
+    if not tok:
+        return False, "未配置微信提醒 Token（可在面板「更新 Cookie」里填 PushPlus / Server酱 / 企业微信 Webhook）"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        if tok.startswith("http://") or tok.startswith("https://"):
+            payload = json.dumps({
+                "msgtype": "markdown",
+                "markdown": {"content": f"### {title}\n{content}"},
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                tok, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+            )
+            resp = json.loads(opener.open(req, timeout=10).read().decode("utf-8", errors="ignore"))
+            if resp.get("errcode") == 0:
+                return True, "已通过企业微信机器人发送提醒"
+            return False, f"企业微信发送失败: {resp.get('errmsg') or resp}"
+        if tok.upper().startswith("SCT"):
+            url = f"https://sctapi.ftqq.com/{tok}.send"
+            body = urllib.parse.urlencode({"title": title, "desp": content}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            resp = json.loads(opener.open(req, timeout=10).read().decode("utf-8", errors="ignore"))
+            if resp.get("code") == 0:
+                return True, "已通过 Server酱发送微信提醒"
+            return False, f"Server酱发送失败: {resp.get('message') or resp}"
+        payload = json.dumps({
+            "token": tok,
+            "title": title,
+            "content": content.replace("\n", "<br>"),
+            "template": "html",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://www.pushplus.plus/send",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        resp = json.loads(opener.open(req, timeout=10).read().decode("utf-8", errors="ignore"))
+        if resp.get("code") == 200:
+            return True, "已通过 PushPlus 发送微信提醒"
+        return False, f"PushPlus 发送失败: {resp.get('msg') or resp}"
+    except Exception as exc:
+        return False, f"微信提醒发送异常: {exc}"
 
 
 def format_failure_report(pin: str, failures: List[Dict[str, Any]]) -> str:
@@ -245,3 +339,25 @@ def format_failure_report(pin: str, failures: List[Dict[str, Any]]) -> str:
         for item in by_cat[cat]:
             lines.append(f"    - {item.get('name')} ({item.get('file')}): {item.get('reason')}")
     return "\n".join(lines)
+
+def clear_cookie_expired_failures(root: str, pin: str) -> int:
+    """更新 Cookie 后清除今天因 Cookie 失效导致的失败记录，方便续跑。"""
+    pin_key = (pin or "default").strip() or "default"
+    removed = 0
+    with _LOCK:
+        data = load_today(root)
+        bucket = data.get(pin_key)
+        if not isinstance(bucket, dict):
+            return 0
+        for fn in list(bucket.keys()):
+            rec = bucket.get(fn) or {}
+            if rec.get("status") == "fail" and is_cookie_expired(str(rec.get("reason") or "")):
+                del bucket[fn]
+                removed += 1
+        if removed:
+            path = _today_path(root)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+    return removed

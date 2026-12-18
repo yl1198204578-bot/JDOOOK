@@ -11,9 +11,12 @@
 """
 import atexit
 import io
+import hmac
 import json
 import os
 import re
+import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -24,6 +27,7 @@ from contextlib import redirect_stdout
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
+HOST = os.environ.get("PANEL_HOST") or "0.0.0.0"
 PORT = int(os.environ.get("PANEL_PORT") or 8765)
 
 
@@ -147,7 +151,7 @@ def _logs_since(seq):
 
 
 # ---------------------------------------------------------------- 脚本清单
-ON_DEMAND_FILES = ("jd_pingjia.py", "jd_beans_7days_new.py")
+ON_DEMAND_FILES = ("jd_pingjia.py", "jd_beans_7days_new.py", "jd_sytj.py")
 
 
 def _scan_scripts():
@@ -242,7 +246,7 @@ def _describe(task):
         elif rtype == 8:
             coupon += 1
     if not bean:
-        supported, reason = False, "奖励不是京豆"
+        supported, reason = False, "已排除任务（每日分享领红包）"
     elif is_widget or atype == TYPE_BROWSE:
         supported, reason = True, ""
     else:
@@ -272,7 +276,7 @@ def _fetch_tasks():
     STATE["ext"] = ext if isinstance(ext, dict) else {}
     STATE["fetched_at"] = time.time()
     count = len([task for task in tasks if _describe(task)["supported"]])
-    _push_log("任务列表已更新：共 %d 个，其中京豆任务 %d 个" % (len(tasks), count))
+    _push_log("任务列表已更新：共 %d 个，其中可做任务 %d 个" % (len(tasks), count))
 
 
 def _run_task(task):
@@ -286,7 +290,7 @@ def _run_task(task):
         _push_log("刷新任务状态失败（用本地缓存继续）：%s" % exc)
     target = fresh or task
     if not L.bean_task(target):
-        _push_log("跳过「%s」：奖励不是京豆" % name)
+        _push_log("跳过「%s」：已排除任务" % name)
         return
     widget_id = str((STATE["ext"] or {}).get("widgetsTaskId") or "")
     if aid == widget_id:
@@ -329,6 +333,8 @@ def _run_script(filename, gap):
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
     cmd = [sys.executable, "-u", runner, path]
+    if filename != "jd_yjwc.py":
+        daily_tracker.mark_running(ROOT, _active_pin(), filename, _script_name_for(filename))
     _push_log("启动脚本：%s（间隔 %s 秒）" % (filename, gap))
     proc = subprocess.Popen(
         cmd, cwd=ROOT, env=env,
@@ -354,6 +360,12 @@ def _run_script(filename, gap):
             )
             if code != 0:
                 _push_log("失败归因：[%s] %s" % (entry["category"], entry["reason"]))
+                if daily_tracker.is_cookie_expired("".join(captured)):
+                    _ok, _msg = daily_tracker.send_wechat_alert(
+                        "JDOOK 账号 %s Cookie 已失效" % _active_pin(),
+                        "运行【%s】(%s) 时检测到 Cookie 失效：%s" % (_script_name_for(filename), filename, entry["reason"]),
+                    )
+                    _push_log("微信提醒：%s" % _msg)
     finally:
         STATE["proc"] = None
 
@@ -625,13 +637,157 @@ def _cookie_summary():
     cached = []
     if os.path.isdir(cache_dir):
         cached = sorted(fn[:-5] for fn in os.listdir(cache_dir) if fn.endswith(".json"))
+    lan_ip = _detect_lan_ip()
+    tok = _ensure_push_token()
     return {
         "has_jd": bool(jd_raw.strip()),
         "jd_pins": jd_pins,
         "has_web": bool(web_raw.strip()),
         "web_pins": web_pins,
         "cached_pins": cached,
+        "lan_ip": lan_ip,
+        "push_url": f"http://{lan_ip}:{PORT}/api/push_cookie?token={tok}&auto_run=1",
+        "has_wechat": bool((os.environ.get("WECHAT_PUSH_TOKEN") or os.environ.get("PUSHPLUS_TOKEN") or os.environ.get("SERVERCHAN_KEY") or os.environ.get("WECOM_WEBHOOK") or "").strip()),
     }
+
+
+
+def _detect_lan_ip():
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        for info in infos:
+            ip = info[4][0]
+            if not (ip.startswith("127.") or ip.startswith("169.254.") or ip.startswith("198.18.")):
+                return ip
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("223.5.5.5", 80))
+            ip = s.getsockname()[0]
+            if not ip.startswith("198.18."):
+                return ip
+        finally:
+            s.close()
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def _ensure_push_token():
+    tok = (os.environ.get("PANEL_PUSH_TOKEN") or "").strip()
+    if tok:
+        return tok
+    tok = secrets.token_hex(16)
+    _save_env_vars({"PANEL_PUSH_TOKEN": tok})
+    return tok
+
+
+def _request_token(data=None):
+    tok = (request.args.get("token") or request.headers.get("X-Push-Token") or "").strip()
+    if not tok and isinstance(data, dict):
+        tok = str(data.get("token") or "").strip()
+    return tok
+
+
+def _is_authorized(data=None, require_token=False):
+    remote = request.remote_addr or ""
+    if not require_token and remote in ("127.0.0.1", "::1"):
+        return True
+    expected = _ensure_push_token()
+    got = _request_token(data)
+    return bool(expected and got and hmac.compare_digest(got, expected))
+
+
+def _extract_pt_pair(text):
+    m_key = re.search(r"pt_key=([^;,\s&'\x22]+)", text or "")
+    m_pin = re.search(r"pt_pin=([^;,\s&'\x22]+)", text or "")
+    return (m_key.group(1) if m_key else ""), (m_pin.group(1) if m_pin else "")
+
+
+def _current_pt_key_for(pin):
+    jd_raw = os.environ.get("JD_COOKIE") or ""
+    for chunk in re.split(r"[&\r\n]+", jd_raw):
+        k, p = _extract_pt_pair(chunk)
+        if p == pin and k:
+            return k
+    return ""
+
+
+@app.before_request
+def _guard_remote_requests():
+    if request.path == "/api/push_cookie":
+        return None
+    if not _is_authorized(require_token=False):
+        return Response(json.dumps({"ok": False, "msg": "仅限本机访问，或请携带 token"}, ensure_ascii=False),
+                        status=403, mimetype="application/json")
+    return None
+
+
+@app.route("/api/push_cookie", methods=["POST"])
+def api_push_cookie():
+    data = request.get_json(silent=True)
+    if not _is_authorized(data, require_token=True):
+        return Response(json.dumps({"ok": False, "msg": "token 无效"}, ensure_ascii=False),
+                        status=403, mimetype="application/json")
+    raw_cookie = ""
+    pt_key, pt_pin = "", ""
+    auto_run_arg = request.args.get("auto_run")
+    auto_run = False
+    if isinstance(data, dict):
+        raw_cookie = str(data.get("jd_cookie") or data.get("cookie") or "").strip()
+        pt_key = str(data.get("pt_key") or "").strip()
+        pt_pin = str(data.get("pt_pin") or "").strip()
+        if "auto_run" in data:
+            auto_run = str(data.get("auto_run")).lower() in ("1", "true", "yes", "on")
+    else:
+        raw_cookie = request.get_data(as_text=True).strip()
+    if auto_run_arg is not None:
+        auto_run = str(auto_run_arg).lower() in ("1", "true", "yes", "on")
+
+    norm = _normalize_cookie_input(raw_cookie) if raw_cookie else ""
+    if not (pt_key and pt_pin) and norm:
+        k2, p2 = _extract_pt_pair(norm)
+        pt_key = pt_key or k2
+        pt_pin = pt_pin or p2
+
+    if not pt_key or not pt_pin:
+        return Response(json.dumps({"ok": False, "msg": "未提取到 pt_key 和 pt_pin"}, ensure_ascii=False),
+                        status=400, mimetype="application/json")
+
+    if _current_pt_key_for(pt_pin) == pt_key:
+        return Response(json.dumps({
+            "ok": True, "changed": False, "pin": pt_pin,
+            "msg": "pt_key 未变化，已忽略重复推送",
+        }, ensure_ascii=False), mimetype="application/json")
+
+    cache_file = os.path.join(ROOT, "cache", "accounts", f"{pt_pin}.json")
+    if norm and (norm.lower().startswith("curl ") or "User-Agent=" in norm):
+        to_save = norm
+    elif os.path.isfile(cache_file):
+        to_save = f"pt_key={pt_key};pt_pin={pt_pin};"
+    else:
+        to_save = norm or f"pt_key={pt_key};pt_pin={pt_pin};"
+
+    _save_env_vars({"JD_COOKIE": to_save})
+    daily_tracker.clear_cookie_expired_failures(ROOT, pt_pin)
+    try:
+        profiles = ready_accounts(start_author=False)
+        STATE["profiles"] = profiles
+    except Exception as exc:
+        _push_log("手机推送 Cookie 解析提示：%s" % exc)
+    _push_log("收到手机自动推送的新 Cookie（账号：%s），已写入 .env" % pt_pin)
+
+    started = False
+    if auto_run and not STATE["busy"]:
+        started = _start("script", {"file": "jd_yjwc.py", "gap": 6, "label": "jd_yjwc.py"})
+        if started:
+            _push_log("已自动触发「一键完成全部任务」（只跑今日未跑任务）")
+    return Response(json.dumps({
+        "ok": True, "changed": True, "pin": pt_pin, "auto_started": started,
+        "msg": "新 Cookie 已更新" + ("并已自动开始一键完成" if started else ""),
+    }, ensure_ascii=False), mimetype="application/json")
 
 
 @app.route("/api/cookie", methods=["GET", "POST"])
@@ -645,20 +801,26 @@ def api_cookie():
     data = request.get_json(silent=True) or {}
     jd_val = _normalize_cookie_input(data.get("jd_cookie"))
     web_val = _normalize_cookie_input(data.get("webjd_cookie"))
+    wx_val = str(data.get("wechat_token") or "").strip()
     updates = {}
     if jd_val:
         updates["JD_COOKIE"] = jd_val
     if web_val:
         updates["WEBJD_COOKIE"] = web_val
+    if wx_val:
+        updates["WECHAT_PUSH_TOKEN"] = wx_val
     if not updates:
-        return Response(json.dumps({"ok": False, "msg": "请至少填写 JD_COOKIE 或 WEBJD_COOKIE"}, ensure_ascii=False),
+        return Response(json.dumps({"ok": False, "msg": "请至少填写 Cookie 或微信提醒 Token"}, ensure_ascii=False),
                         mimetype="application/json")
     _save_env_vars(updates)
+    if "JD_COOKIE" in updates:
+        for _pin in _cookie_summary().get("jd_pins") or []:
+            daily_tracker.clear_cookie_expired_failures(ROOT, _pin)
     pins = []
     warn = ""
     if "JD_COOKIE" in updates:
         try:
-            profiles = ready_accounts()
+            profiles = ready_accounts(start_author=False)
             STATE["profiles"] = profiles
             pins = [p.pt_pin for p in profiles]
             if not pins:
@@ -673,6 +835,18 @@ def api_cookie():
     msg = warn or ("Cookie 已更新并生效（账号：%s）" % ("、".join(pins) if pins else "已保存"))
     return Response(json.dumps({"ok": True, "pins": pins, "msg": msg, "warn": bool(warn), **summary}, ensure_ascii=False),
                     mimetype="application/json")
+
+
+@app.route("/api/test_wechat", methods=["POST"])
+def api_test_wechat():
+    data = request.get_json(silent=True) or {}
+    tok = str(data.get("wechat_token") or "").strip()
+    ok, msg = daily_tracker.send_wechat_alert(
+        "JDOOK 微信提醒测试",
+        "配置成功！以后当账号 Cookie 失效时，系统会立即停止后续任务并第一时间通过微信通知你。",
+        token=tok,
+    )
+    return Response(json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False), mimetype="application/json")
 
 
 # ---------------------------------------------------------------- 页面
@@ -728,6 +902,10 @@ PAGE = r"""<!DOCTYPE html>
   .item{display:flex;align-items:center;gap:12px;padding:9px 16px;border-bottom:1px solid #f2f3f5;cursor:pointer}
   .item:hover{background:#fafbfc}
   .item.active{background:#eef4ff}
+  .item.running{background:#d1fae5;border-left:4px solid #059669}
+  .item.running .nm{color:#065f46;font-weight:700}
+  .item.failed{background:#fee2e2;border-left:4px solid var(--red)}
+  .item.failed .nm{color:#991b1b}
   .item .nm{font-weight:500;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .item .meta{color:var(--sub);font-size:12px;font-family:ui-monospace,Consolas,monospace;
               margin-left:auto;white-space:nowrap}
@@ -743,7 +921,10 @@ PAGE = r"""<!DOCTYPE html>
   .tag.bean{background:#eaf5ee;color:var(--green)}
   .tag.no{background:#f2f3f5;color:var(--gray)}
   .tag.warn{background:#fff5e6;color:var(--amber)}
-  .tag.fail{background:#fdecea;color:var(--red)}
+  @keyframes jdPulse{0%,100%{opacity:1}50%{opacity:.55}}
+  .tag.running{background:#059669;color:#fff;font-weight:700;animation:jdPulse 1.4s infinite}
+  .tag.done_ok{background:#edf2ff;color:var(--blue)}
+  .tag.fail{background:#fdecea;color:var(--red);font-weight:600}
   .prog{font-variant-numeric:tabular-nums;color:var(--sub);font-size:13px;white-space:nowrap}
   .prog b{color:var(--text)}
   #log{height:min(70vh,660px);overflow:auto;padding:12px 14px;background:#1e2126;color:#d7dae0;
@@ -826,6 +1007,16 @@ PAGE = r"""<!DOCTYPE html>
     <textarea id="inJdCookie" placeholder="例如：pt_key=app_open...;pt_pin=jd_xxx; 或直接粘贴抓包复制的整段 curl ..."></textarea>
     <label for="inWebCookie">网页端 WEBJD_COOKIE（可选，仅网页签到中心用；留空保持不变）</label>
     <textarea id="inWebCookie" style="min-height:60px" placeholder="例如：包含 thor=...; pin=...; 的完整 Cookie 串"></textarea>
+    <label for="inWechatToken">微信失效提醒 Token / Webhook（可选：支持 PushPlus Token / Server酱 SCT... / 企业微信机器人 Webhook）</label>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input id="inWechatToken" placeholder="填 PushPlus Token、Server酱 SCT... 或企业微信 Webhook（留空保持不变）" style="flex:1;padding:6px 8px;border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,Consolas,monospace">
+      <button id="btnTestWechat" type="button">测试微信提醒</button>
+    </div>
+    <label for="pushUrlBox">手机自动推送地址（同一 Wi-Fi 下供 Quantumult X / Surge / Loon / 快捷指令自动同步）</label>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input id="pushUrlBox" readonly style="flex:1;padding:6px 8px;border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,Consolas,monospace;background:#f8fafc">
+      <button id="btnCopyPush" type="button">复制地址</button>
+    </div>
     <div class="modal-msg" id="cookieMsg"></div>
     <div class="modal-acts">
       <button id="btnCookieCancel">取消</button>
@@ -835,7 +1026,7 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 <script>
-let SEQ=0, SCRIPTS=[], ON_DEMAND=[], TASKS=[], FETCHED=0, BUSY=false, TIMER=null, TAB="scripts", CUR="";
+let SEQ=0, SCRIPTS=[], ON_DEMAND=[], TASKS=[], FETCHED=0, BUSY=false, TIMER=null, TAB="scripts", CUR="", POLL_N=0;
 const $ = (id)=>document.getElementById(id);
 
 function fmtTime(ts){
@@ -879,11 +1070,14 @@ function renderScripts(){
   if(!rows.length){ $("scriptList").innerHTML='<div class="empty">没有匹配的脚本</div>'; return; }
   let html="";
   rows.forEach(s=>{
-    const active = CUR && CUR===s.file;
+    const isRunning = (CUR && CUR===s.file) || s.today_status==="running";
+    const isFailed = !isRunning && s.today_status==="fail";
+    const rowCls = isRunning ? " running" : (isFailed ? " failed" : "");
     let badge="";
-    if(s.today_status==="ok") badge='<span class="tag bean">今日已跑</span>';
-    else if(s.today_status==="fail") badge='<span class="tag fail" title="'+escapeHtml(s.today_reason||"")+'">今日失败 · '+escapeHtml(s.today_category||"系统/风控原因")+'</span>';
-    html += '<div class="item'+(active?" active":"")+'" data-file="'+escapeHtml(s.file)+'">'
+    if(isRunning) badge='<span class="tag running">● 运行中</span>';
+    else if(isFailed) badge='<span class="tag fail" title="'+escapeHtml(s.today_reason||"")+'">今日失败 · '+escapeHtml(s.today_category||"系统/风控原因")+'</span>';
+    else if(s.today_status==="ok") badge='<span class="tag done_ok">今日已完成</span>';
+    html += '<div class="item'+rowCls+'" data-file="'+escapeHtml(s.file)+'">'
       + '<span class="nm">'+escapeHtml(s.name)+'</span>'
       + '<span class="meta">'+escapeHtml(s.sched||s.file)+'</span>'
       + badge
@@ -967,7 +1161,8 @@ function startPoll(){
   poll();
 }
 async function poll(){
-  const r=await fetch("/api/logs?since="+SEQ); const d=await r.json();
+  let d;
+  try{ const r=await fetch("/api/logs?since="+SEQ); d=await r.json(); }catch(e){ return; }
   if(d.logs&&d.logs.length){
     const box=$("log");
     if(SEQ===0) box.innerHTML="";
@@ -987,7 +1182,11 @@ async function poll(){
     clearInterval(TIMER); TIMER=null;
     await reloadScripts();
     if(TAB==="tasks") await loadTasks();
-  } else { setStatus(); }
+  } else {
+    setStatus();
+    POLL_N++;
+    if(BUSY && POLL_N % 2 === 0){ try{ await reloadScripts(); }catch(e){} }
+  }
 }
 
 /* ---------- 交互 ---------- */
@@ -1008,26 +1207,28 @@ $("hideDone").onchange=renderTasks;
 
 async function openCookieModal(){
   $("cookieMsg").textContent=""; $("cookieMsg").className="modal-msg";
-  $("inJdCookie").value=""; $("inWebCookie").value="";
+  $("inJdCookie").value=""; $("inWebCookie").value=""; $("inWechatToken").value="";
   $("cookieModal").hidden=false;
   const r=await fetch("/api/cookie"); const d=await r.json();
   const jdText = d.jd_pins && d.jd_pins.length ? d.jd_pins.join("、") : (d.has_jd ? "已配置" : "未配置");
   const webText = d.web_pins && d.web_pins.length ? d.web_pins.join("、") : (d.has_web ? "已配置" : "未配置");
   const cacheText = d.cached_pins && d.cached_pins.length ? d.cached_pins.join("、") : "无";
-  $("cookieInfo").textContent = "当前 JD_COOKIE：" + jdText + " ｜ WEBJD_COOKIE：" + webText + " ｜ 已缓存设备：" + cacheText;
+  const wxText = d.has_wechat ? "已配置" : "未配置";
+  $("cookieInfo").textContent = "JD_COOKIE：" + jdText + " ｜ WEBJD_COOKIE：" + webText + " ｜ 微信提醒：" + wxText;
+  if(d.push_url) $("pushUrlBox").value = d.push_url;
   if(d.jd_pins && d.jd_pins.length) $("acct").textContent="账号 " + d.jd_pins.join("、");
 }
 async function saveCookie(andRunAll){
-  const jd=$("inJdCookie").value.trim(), web=$("inWebCookie").value.trim();
-  if(!jd && !web){
+  const jd=$("inJdCookie").value.trim(), web=$("inWebCookie").value.trim(), wx=$("inWechatToken").value.trim();
+  if(!jd && !web && !wx){
     $("cookieMsg").className="modal-msg err";
-    $("cookieMsg").textContent="请至少粘贴 JD_COOKIE 或 WEBJD_COOKIE";
+    $("cookieMsg").textContent="请至少填写 Cookie 或微信提醒 Token";
     return;
   }
   $("btnCookieSave").disabled=true; $("btnCookieRun").disabled=true;
   try{
     const r=await fetch("/api/cookie",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({jd_cookie:jd, webjd_cookie:web})});
+      body:JSON.stringify({jd_cookie:jd, webjd_cookie:web, wechat_token:wx})});
     const d=await r.json();
     if(!d.ok){
       $("cookieMsg").className="modal-msg err";
@@ -1048,6 +1249,20 @@ async function saveCookie(andRunAll){
   }
 }
 $("btnCookie").onclick=openCookieModal;
+$("btnTestWechat").onclick=async()=>{
+  const wx=$("inWechatToken").value.trim();
+  $("cookieMsg").className="modal-msg"; $("cookieMsg").textContent="正在发送测试提醒…";
+  const r=await fetch("/api/test_wechat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({wechat_token:wx})});
+  const d=await r.json();
+  $("cookieMsg").className=d.ok?"modal-msg":"modal-msg err";
+  $("cookieMsg").textContent=d.msg||(d.ok?"已发送":"发送失败");
+};
+$("btnCopyPush").onclick=async()=>{
+  const v=$("pushUrlBox").value;
+  if(!v) return;
+  try{ await navigator.clipboard.writeText(v); $("cookieMsg").className="modal-msg"; $("cookieMsg").textContent="已复制手机推送地址"; }
+  catch(e){ $("pushUrlBox").select(); document.execCommand("copy"); $("cookieMsg").className="modal-msg"; $("cookieMsg").textContent="已复制手机推送地址"; }
+};
 $("btnCookieCancel").onclick=()=>{ $("cookieModal").hidden=true; };
 $("cookieModal").onclick=(ev)=>{ if(ev.target===$("cookieModal")) $("cookieModal").hidden=true; };
 $("btnCookieSave").onclick=()=>saveCookie(false);
@@ -1092,7 +1307,9 @@ def main():
     url = "http://127.0.0.1:%d" % PORT
     if "--no-open" not in sys.argv:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    app.run(host="127.0.0.1", port=PORT, debug=False, use_reloader=False, threaded=True)
+    _ensure_push_token()
+    _push_log("手机局域网推送地址：http://%s:%d/api/push_cookie?token=***&auto_run=1" % (_detect_lan_ip(), PORT))
+    app.run(host=HOST, port=PORT, debug=False, use_reloader=False, threaded=True)
 
 
 if __name__ == "__main__":
